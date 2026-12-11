@@ -24,6 +24,7 @@ export function LoginForm({
   const [password, setPassword] = useState("");
   const [show, setShow] = useState(false);
   const [remember, setRemember] = useState(true);
+  const [allowAllHostnames, setAllowAllHostnames] = useState(false);
   const [challenge, setChallenge] = useState<Captcha | null>(null);
   const [code, setCode] = useState("");
   const [busy, setBusy] = useState(false);
@@ -62,6 +63,7 @@ export function LoginForm({
       challengeId: challenge.challengeId,
       captcha: code,
       remember,
+      allowAllHostnames,
     });
     setPassword("");
     setShow(false);
@@ -140,14 +142,31 @@ export function LoginForm({
           busy={busy}
         />
       )}
-      <label className="check-label">
-        <Checkbox
-          checked={remember}
-          onCheckedChange={(v) => setRemember(v === true)}
-          disabled={busy}
-        />
-        Keep me signed in on this device
-      </label>
+      <div className="login-options">
+        <label className="check-label">
+          <Checkbox
+            checked={remember}
+            onCheckedChange={(v) => setRemember(v === true)}
+            disabled={busy}
+          />
+          Keep me signed in on this device
+        </label>
+        <div>
+          <label className="check-label" htmlFor="allow-all-hostnames">
+            <Checkbox
+              id="allow-all-hostnames"
+              checked={allowAllHostnames}
+              onCheckedChange={(v) => setAllowAllHostnames(v === true)}
+              disabled={busy}
+              aria-describedby="download-hosts-help"
+            />
+            Allow all hostnames
+          </label>
+          <p className="hint" id="download-hosts-help">
+            Follow HTTPS redirects to other download hosts.
+          </p>
+        </div>
+      </div>
       <Button
         className="login-submit"
         type="submit"

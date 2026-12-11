@@ -17,6 +17,7 @@ use zeroize::Zeroizing;
 
 pub struct CloudClient {
     pub http: Client,
+    redirect_http: Client,
     account: String,
     flight: String,
     challenge: Mutex<Option<Challenge>>,
@@ -31,16 +32,17 @@ impl CloudClient {
     }
     pub fn new(account: &str, flight: &str, timeout: u64) -> Result<Self> {
         let jar = Arc::new(reqwest::cookie::Jar::default());
-        let http = Client::builder()
-            .cookie_provider(jar)
-            .user_agent("DJICloudResearchClient/1.0")
-            .timeout(Duration::from_secs(timeout))
-            .connect_timeout(Duration::from_secs(15))
-            .referer(false)
-            .redirect(reqwest::redirect::Policy::none())
-            .build()?;
+        let http = || {
+            Client::builder()
+                .user_agent("DJICloudResearchClient/1.0")
+                .timeout(Duration::from_secs(timeout))
+                .connect_timeout(Duration::from_secs(15))
+                .referer(false)
+                .redirect(reqwest::redirect::Policy::none())
+        };
         Ok(Self {
-            http,
+            http: http().cookie_provider(jar).build()?,
+            redirect_http: http().build()?,
             account: account.into(),
             flight: flight.into(),
             challenge: Mutex::new(None),
@@ -148,14 +150,25 @@ impl CloudClient {
         crate::cloud::pagination::record_list(&data)?;
         Ok(())
     }
-    pub async fn download(&self, token: &str, filename: &str) -> Result<reqwest::Response> {
+    pub async fn download(
+        &self,
+        token: &str,
+        filename: &str,
+        allow_all_hostnames: bool,
+    ) -> Result<reqwest::Response> {
         let mut url = Url::parse(&format!("{}/zipdownload", self.flight))
             .map_err(|_| Error::Invalid("Invalid cloud URL".into()))?;
         url.query_pairs_mut()
             .append_pair("token", token)
             .append_pair("filename", filename);
+        let mut anonymous = false;
         for hop in 0..=10 {
-            let response = self.http.get(url.clone()).send().await?;
+            let client = if anonymous {
+                &self.redirect_http
+            } else {
+                &self.http
+            };
+            let response = client.get(url.clone()).send().await?;
             if response.status().is_redirection() {
                 if hop == 10 {
                     return Err(Error::Invalid("Too many cloud redirects".into()));
@@ -168,21 +181,37 @@ impl CloudClient {
                 let next = url
                     .join(location)
                     .map_err(|_| Error::Invalid("Invalid redirect location".into()))?;
-                if !allowed_redirect(&next) {
-                    return Err(Error::Invalid("Download redirect was rejected: destination is outside the trusted HTTPS hosts.".into()));
+                if !allowed_redirect(&next, allow_all_hostnames) {
+                    let message = if allow_all_hostnames {
+                        "Download redirects require an HTTPS URL on port 443 without embedded credentials."
+                    } else {
+                        "Download redirect was rejected: destination is outside the trusted HTTPS hosts."
+                    };
+                    return Err(Error::Invalid(message.into()));
                 }
+                // Keep the session cookie jar out of any chain that leaves the allowlist.
+                anonymous = anonymous || (allow_all_hostnames && !allowed_redirect(&next, false));
                 url = next;
                 continue;
             }
-            check_status(response.status())?;
+            let status = response.status();
+            if anonymous && matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+                return Err(Error::Invalid(format!(
+                    "Download host returned HTTP {}.",
+                    status.as_u16()
+                )));
+            }
+            check_status(status)?;
             let mime = response
                 .headers()
                 .get("content-type")
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or("");
             if mime.contains("json") {
-                let payload = json_response(response).await?;
-                check_api_error(&payload)?;
+                if !anonymous {
+                    let payload = json_response(response).await?;
+                    check_api_error(&payload)?;
+                }
                 return Err(Error::Schema(
                     "Download returned JSON instead of a flight log".into(),
                 ));
@@ -192,15 +221,16 @@ impl CloudClient {
         Err(Error::Invalid("Too many redirects".into()))
     }
 }
-pub fn allowed_redirect(url: &Url) -> bool {
+pub fn allowed_redirect(url: &Url, allow_all_hostnames: bool) -> bool {
     url.scheme() == "https"
         && url.username().is_empty()
         && url.password().is_none()
         && url.port_or_known_default() == Some(443)
         && url.host_str().is_some_and(|host| {
-            ["dji.com", "djicdn.com", "djistatic.com", "amazonaws.com"]
-                .iter()
-                .any(|root| host == *root || host.ends_with(&format!(".{root}")))
+            allow_all_hostnames
+                || ["dji.com", "djicdn.com", "djistatic.com", "amazonaws.com"]
+                    .iter()
+                    .any(|root| host == *root || host.ends_with(&format!(".{root}")))
         })
 }
 pub fn check_status(status: StatusCode) -> Result<()> {
@@ -267,4 +297,43 @@ pub fn extract_token(payload: &Value) -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hostname_opt_in_accepts_additional_download_hosts() {
+        for host in [
+            "dji.com",
+            "files.example.djicdn.com",
+            "djistatic.com",
+            "amazonaws.com",
+        ] {
+            let url = Url::parse(&format!("https://{host}/log.zip")).unwrap();
+            assert!(allowed_redirect(&url, false));
+            assert!(allowed_redirect(&url, true));
+        }
+        for host in ["archive.example", "dji.com.example"] {
+            let url = Url::parse(&format!("https://{host}:443/log.zip")).unwrap();
+            assert!(!allowed_redirect(&url, false));
+            assert!(allowed_redirect(&url, true));
+        }
+    }
+
+    #[test]
+    fn hostname_opt_in_preserves_transport_and_credential_checks() {
+        for location in [
+            "http://dji.com/log.zip",
+            "https://dji.com:8443/log.zip",
+            "https://user@dji.com/log.zip",
+            "https://:secret@dji.com/log.zip",
+            "file:///log.zip",
+        ] {
+            let url = Url::parse(location).unwrap();
+            assert!(!allowed_redirect(&url, false), "{location}");
+            assert!(!allowed_redirect(&url, true), "{location}");
+        }
+    }
 }

@@ -63,6 +63,8 @@ pub struct SessionSnapshot {
 struct VaultSession {
     email: String,
     token: String,
+    #[serde(default)]
+    allow_all_hostnames: bool,
 }
 impl Drop for VaultSession {
     fn drop(&mut self) {
@@ -70,9 +72,14 @@ impl Drop for VaultSession {
         self.token.zeroize();
     }
 }
+#[derive(Clone)]
+pub struct SessionToken {
+    pub value: Zeroizing<String>,
+    pub allow_all_hostnames: bool,
+}
 struct Session {
     snapshot: SessionSnapshot,
-    token: Option<Zeroizing<String>>,
+    token: Option<SessionToken>,
 }
 pub struct SessionService {
     pub cloud: Arc<CloudClient>,
@@ -123,7 +130,7 @@ impl SessionService {
         emit(self.sink.as_ref(), "session:changed", &snapshot);
         self.changed.notify_waiters();
     }
-    pub fn credentials(&self) -> Result<(String, Zeroizing<String>)> {
+    pub fn credentials(&self) -> Result<(String, SessionToken)> {
         let s = self.state.lock().expect("session mutex");
         if s.snapshot.state != SessionState::Connected {
             return Err(
@@ -157,31 +164,39 @@ impl SessionService {
         let stored = tokio::task::spawn_blocking(move || vault.read())
             .await
             .map_err(|_| Error::Vault)?;
-        let mut stored = match stored {
+        let stored = match stored {
             Ok(s) => s,
             Err(e) => {
                 self.set(SessionState::Disconnected, Some(e.to_string()));
                 return Err(e);
             }
         };
-        if let Some(secret) = stored.as_ref() {
-            if let Ok(bundle) = serde_json::from_str::<VaultSession>(secret) {
+        let mut stored = stored.map(|value| SessionToken {
+            value,
+            allow_all_hostnames: false,
+        });
+        if let Some(token) = &mut stored {
+            if let Ok(bundle) = serde_json::from_str::<VaultSession>(&token.value) {
                 let account = self.db.account(&bundle.email)?;
                 {
                     let mut s = self.state.lock().expect("session mutex");
                     s.snapshot.email = Some(bundle.email.clone());
                     s.snapshot.account_id = Some(account);
                 }
-                stored = Some(Zeroizing::new(bundle.token.clone()));
+                token.value = Zeroizing::new(bundle.token.clone());
+                token.allow_all_hostnames = bundle.allow_all_hostnames;
             }
         }
-        if self.state.lock().expect("session mutex").token.is_none() {
-            self.state.lock().expect("session mutex").token = stored;
-        }
-        let token = self.state.lock().expect("session mutex").token.clone();
+        let token = {
+            let mut s = self.state.lock().expect("session mutex");
+            if s.token.is_none() {
+                s.token = stored;
+            }
+            s.token.clone()
+        };
         match token {
             None => self.set(SessionState::Disconnected, None),
-            Some(token) => match self.cloud.validate(&token).await {
+            Some(token) => match self.cloud.validate(&token.value).await {
                 Ok(()) => {
                     let account = self.snapshot().account_id;
                     if let Some(id) = account {
@@ -199,9 +214,9 @@ impl SessionService {
     }
     pub async fn validate_current(&self) -> Result<()> {
         let (_, token) = self.credentials()?;
-        match self.cloud.validate(&token).await {
+        match self.cloud.validate(&token.value).await {
             Err(Error::Expired) => {
-                self.reject_token(&token).await?;
+                self.reject_token(&token.value).await?;
                 Err(Error::Expired)
             }
             result => result,
@@ -214,6 +229,7 @@ impl SessionService {
         challenge_id: &str,
         answer: &str,
         remember: bool,
+        allow_all_hostnames: bool,
     ) -> Result<SessionSnapshot> {
         let _gate = self.gate.lock().await;
         self.set(SessionState::Authenticating, None);
@@ -238,6 +254,7 @@ impl SessionService {
             serde_json::to_string(&VaultSession {
                 email: email.trim().to_lowercase(),
                 token: token.to_string(),
+                allow_all_hostnames,
             })
             .map_err(|_| Error::Vault)?,
         );
@@ -258,7 +275,10 @@ impl SessionService {
         self.db.validated(&account)?;
         {
             let mut s = self.state.lock().expect("session mutex");
-            s.token = Some(token);
+            s.token = Some(SessionToken {
+                value: token,
+                allow_all_hostnames,
+            });
             s.snapshot.email = Some(email.trim().to_lowercase());
             s.snapshot.account_id = Some(account);
         }
@@ -276,8 +296,14 @@ impl SessionService {
     }
     pub async fn reject_token(&self, rejected: &str) -> Result<()> {
         let _gate = self.gate.lock().await;
-        let current = self.state.lock().expect("session mutex").token.clone();
-        if current.as_deref().map(|s| s.as_str()) == Some(rejected) {
+        let matches = self
+            .state
+            .lock()
+            .expect("session mutex")
+            .token
+            .as_ref()
+            .is_some_and(|token| token.value.as_str() == rejected);
+        if matches {
             self.expire_inner().await?;
         }
         Ok(())
@@ -295,5 +321,29 @@ impl SessionService {
             .await
             .map_err(|_| Error::Vault)??;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remembered_sessions_default_to_the_allowlist() {
+        let session: VaultSession =
+            serde_json::from_str(r#"{"email":"pilot@example.com","token":"test-token"}"#).unwrap();
+        assert!(!session.allow_all_hostnames);
+    }
+
+    #[test]
+    fn remembered_sessions_retain_hostname_opt_in() {
+        let session = VaultSession {
+            email: "pilot@example.com".into(),
+            token: "test-token".into(),
+            allow_all_hostnames: true,
+        };
+        let saved = serde_json::to_string(&session).unwrap();
+        let restored: VaultSession = serde_json::from_str(&saved).unwrap();
+        assert!(restored.allow_all_hostnames);
     }
 }

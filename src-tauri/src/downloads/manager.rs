@@ -235,7 +235,21 @@ impl DownloadManager {
         cancel: &CancellationToken,
     ) -> Result<()> {
         let (_, token) = self.session.credentials()?;
-        let response = tokio::select! {_=cancel.cancelled()=>return Err(Error::Cancelled),r=self.session.cloud.download(&token,&record.original_filename)=>match r {Err(Error::Expired)=>{self.session.reject_token(&token).await?;return Err(Error::Expired);},other=>other?}};
+        let result = tokio::select! {
+            _ = cancel.cancelled() => return Err(Error::Cancelled),
+            result = self.session.cloud.download(
+                &token.value,
+                &record.original_filename,
+                token.allow_all_hostnames,
+            ) => result,
+        };
+        let response = match result {
+            Err(Error::Expired) => {
+                self.session.reject_token(&token.value).await?;
+                return Err(Error::Expired);
+            }
+            other => other?,
+        };
         let total = response.content_length();
         if total.is_some_and(|n| n > extractor::MAX_FILE_BYTES) {
             return Err(Error::Invalid("Download exceeds the 512 MiB limit.".into()));

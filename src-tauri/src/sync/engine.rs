@@ -126,11 +126,11 @@ impl SyncEngine {
             let mut retries = 0;
             let payload = loop {
                 let (_, token) = self.session.credentials()?;
-                let result = tokio::select! {_=cancel.cancelled()=>return Err(Error::Cancelled),r=self.session.cloud.page(&token,page,PAGE_SIZE)=>r};
+                let result = tokio::select! {_=cancel.cancelled()=>return Err(Error::Cancelled),r=self.session.cloud.page(&token.value,page,PAGE_SIZE)=>r};
                 match result {
                     Ok(payload) => break payload,
                     Err(Error::Expired) => {
-                        self.session.reject_token(&token).await?;
+                        self.session.reject_token(&token.value).await?;
                         if !resume_auth {
                             return Err(Error::Expired);
                         }

@@ -68,6 +68,7 @@ async fn login(
     challenge_id: String,
     captcha: String,
     remember: bool,
+    allow_all_hostnames: Option<bool>,
 ) -> Result<SessionSnapshot> {
     let password = Zeroizing::new(password);
     if (state.downloads.active() || state.engine.active())
@@ -77,7 +78,14 @@ async fn login(
     }
     state
         .session
-        .login(email, password, &challenge_id, &captcha, remember)
+        .login(
+            email,
+            password,
+            &challenge_id,
+            &captcha,
+            remember,
+            allow_all_hostnames.unwrap_or_default(),
+        )
         .await
 }
 #[tauri::command]
