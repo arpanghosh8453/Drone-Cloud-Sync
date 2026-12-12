@@ -1,12 +1,12 @@
 pub mod migrations;
 mod scan;
-pub use scan::{ScanLink, ScannedFile};
 use crate::{
     cloud::models::FlightRecord,
     downloads::progress::DownloadProgress,
     errors::{Error, Result},
 };
 use rusqlite::{params, Connection, OptionalExtension};
+pub use scan::{ScanLink, ScannedFile};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{collections::BTreeMap, path::Path, sync::Mutex};
