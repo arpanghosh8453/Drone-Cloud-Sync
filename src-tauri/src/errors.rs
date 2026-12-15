@@ -7,6 +7,12 @@ pub enum Error {
     Offline,
     #[error("Cloud request was rejected (code {0}). Check your credentials or verification code.")]
     Api(String),
+    #[error("File not found on the server (404).")]
+    DownloadNotFound,
+    #[error("Download request was rejected (code {0}).")]
+    DownloadRejected(String),
+    #[error("{source} Response from {host}.")]
+    DownloadResponse { host: String, source: Box<Error> },
     #[error("Cloud response structure changed: {0}")]
     Schema(String),
     #[error("Operation cancelled")]
@@ -24,6 +30,14 @@ pub enum Error {
     #[error("Cloud is rate limited. Try again later.")]
     RateLimited,
 }
+impl Error {
+    pub fn download_cause(&self) -> &Self {
+        match self {
+            Self::DownloadResponse { source, .. } => source,
+            _ => self,
+        }
+    }
+}
 pub type Result<T> = std::result::Result<T, Error>;
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -36,7 +50,7 @@ impl Serialize for Error {
         &self,
         serializer: S,
     ) -> std::result::Result<S::Ok, S::Error> {
-        let kind = match self {
+        let kind = match self.download_cause() {
             Self::Expired => "expired",
             Self::Offline => "offline",
             Self::Cancelled => "cancelled",

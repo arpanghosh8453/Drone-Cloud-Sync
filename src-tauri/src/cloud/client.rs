@@ -195,30 +195,47 @@ impl CloudClient {
                 continue;
             }
             let status = response.status();
-            if anonymous && matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
-                return Err(Error::Invalid(format!(
-                    "Download host returned HTTP {}.",
-                    status.as_u16()
-                )));
-            }
-            check_status(status)?;
+            let host = response.url().host_str().unwrap_or("unknown host");
+            check_status(status).map_err(|error| {
+                let error = match error {
+                    Error::Expired if anonymous => Error::Api(status.as_u16().to_string()),
+                    error => error,
+                };
+                download_response_error(host, error)
+            })?;
             let mime = response
                 .headers()
                 .get("content-type")
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or("");
             if mime.contains("json") {
+                let host = host.to_owned();
                 if !anonymous {
-                    let payload = json_response(response).await?;
-                    check_api_error(&payload)?;
+                    let payload = json_response(response)
+                        .await
+                        .map_err(|error| download_response_error(&host, error))?;
+                    check_api_error(&payload)
+                        .map_err(|error| download_response_error(&host, error))?;
                 }
-                return Err(Error::Schema(
-                    "Download returned JSON instead of a flight log".into(),
+                return Err(download_response_error(
+                    &host,
+                    Error::Schema("Download returned JSON instead of a flight log".into()),
                 ));
             }
             return Ok(response);
         }
         Err(Error::Invalid("Too many redirects".into()))
+    }
+}
+fn download_response_error(host: &str, error: Error) -> Error {
+    let source = match error {
+        Error::Api(code) if code == "404" => Error::DownloadNotFound,
+        Error::Api(code) => Error::DownloadRejected(code),
+        error => error,
+    };
+    Error::DownloadResponse {
+        host: host.into(),
+        source: Box::new(source),
     }
 }
 pub fn allowed_redirect(url: &Url, allow_all_hostnames: bool) -> bool {
@@ -302,6 +319,27 @@ pub fn extract_token(payload: &Value) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn download_not_found_identifies_the_responding_host() {
+        for location in [
+            "https://mydjiflight.dji.com/flight/zipdownload?token=secret",
+            "https://archive.example/log.zip?signature=secret",
+        ] {
+            let url = Url::parse(location).unwrap();
+            let host = url.host_str().unwrap();
+            let error =
+                download_response_error(host, check_status(StatusCode::NOT_FOUND).unwrap_err());
+            assert_eq!(
+                error.to_string(),
+                format!("File not found on the server (404). Response from {host}.")
+            );
+        }
+        assert!(check_status(StatusCode::NOT_FOUND)
+            .unwrap_err()
+            .to_string()
+            .contains("Check your credentials"));
+    }
 
     #[test]
     fn hostname_opt_in_accepts_additional_download_hosts() {

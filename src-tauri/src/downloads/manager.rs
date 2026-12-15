@@ -162,7 +162,7 @@ impl DownloadManager {
                 }
                 match self.transfer(&record, &folder, &mut p, &cancel).await {
                     Ok(()) => break Ok(()),
-                    Err(Error::Expired) => {
+                    Err(e) if matches!(e.download_cause(), Error::Expired) => {
                         if self.session.snapshot().state
                             == crate::auth::session::SessionState::Connected
                         {
@@ -170,20 +170,26 @@ impl DownloadManager {
                         }
                         p.state = "Paused".into();
                         p.speed = 0.;
-                        p.error = Some(Error::Expired.to_string());
+                        p.error = Some(e.to_string());
                         let _ = self.publish(&p, "download:progress");
                         if let Err(e) = self.session.wait_connected(&cancel).await {
                             break Err(e);
                         }
                         continue;
                     }
-                    Err(e @ (Error::Offline | Error::RateLimited)) if retries < 2 => {
+                    Err(e)
+                        if retries < 2
+                            && matches!(
+                                e.download_cause(),
+                                Error::Offline | Error::RateLimited
+                            ) =>
+                    {
                         retries += 1;
                         p.state = "Retrying".into();
                         p.speed = 0.;
                         p.error = Some(e.to_string());
                         let _ = self.publish(&p, "download:progress");
-                        let delay = if matches!(e, Error::RateLimited) {
+                        let delay = if matches!(e.download_cause(), Error::RateLimited) {
                             5u64
                         } else {
                             1
@@ -244,9 +250,9 @@ impl DownloadManager {
             ) => result,
         };
         let response = match result {
-            Err(Error::Expired) => {
+            Err(e) if matches!(e.download_cause(), Error::Expired) => {
                 self.session.reject_token(&token.value).await?;
-                return Err(Error::Expired);
+                return Err(e);
             }
             other => other?,
         };
